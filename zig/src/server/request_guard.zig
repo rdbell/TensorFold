@@ -27,6 +27,7 @@ pub const Policy = struct {
                 origins += 1;
             }
         }
+        if (!p.loopback_bind and hosts == 0 and origins == 0) return null;
         if (hosts != 1) return .host;
         const h = authority(host.?, true) orelse return .host;
         if (p.loopback_bind) {
