@@ -157,6 +157,20 @@ fn scanSingle(a: Allocator, text: []const u8, body_start: usize, finished: bool)
     return if (finished) .{ .skip = text.len } else .pending;
 }
 
+/// End byte of one complete `[TOOL_CALLS]` envelope starting at `payload`, or null if incomplete/malformed.
+pub fn envelopeEnd(a: Allocator, text: []const u8, payload: usize) Allocator.Error!?usize {
+    const body = skipSpaces(text, payload);
+    if (body >= text.len) return null;
+    if (text[body] == '[') return switch (try scanJson(a, text, body)) {
+        .end => |v| v,
+        .broken, .incomplete => null,
+    };
+    return switch (try scanSingle(a, text, body, true)) {
+        .parsed => |c| if (c.name.len > 0) c.end else null,
+        .pending, .skip => null,
+    };
+}
+
 const bare_args = @import("tool_mistral_bare.zig");
 
 /// Rewrite complete Mistral `[TOOL_CALLS]` blocks for offered tools into `<tool_call>` JSON blocks.

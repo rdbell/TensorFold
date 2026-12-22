@@ -86,7 +86,7 @@ fn verify(seen: Seen, count: usize, reasoning: []const u8, answer: []const u8) !
 }
 
 fn check(a: Allocator, c: Case, body: []const u8, after: []const u8, count: usize, reasoning: []const u8, answer: []const u8) !void {
-    const open = if (!c.own_open) "" else if (c.markers.open.len > 0) c.markers.open else if (std.mem.eql(u8, c.markers.close, reply.mm_markers.close)) "<mm:think>" else "<think>";
+    const open = if (!c.own_open) "" else if (c.markers.open.len > 0) c.markers.open else if (std.mem.eql(u8, c.markers.close, reply.mm_markers.close)) "<mm:think>" else if (std.mem.eql(u8, c.markers.close, reply.mistral_markers.close)) "[THINK]" else "<think>";
     const before = try std.mem.concat(a, u8, &.{ open, "\n", body });
     for ([_]bool{ true, false }) |single_close| {
         var tokens: std.ArrayList(u32) = .empty;
@@ -225,5 +225,72 @@ test "thinking tail: partial call envelopes and prose payloads stay reasoning" {
     const prose = "Plan. <|tool_call> is just an example <tool_call|>";
     const split = try reply.splitThinking(a, prose ++ "</think>", true, reply.think_markers);
     try std.testing.expectEqualStrings(prose, split.reasoning);
+    try std.testing.expectEqualStrings("", split.answer);
+}
+
+test "mistral thinking: optional [THINK], direct [TOOL_CALLS], unclosed [THINK], and closed tail" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = reply.mistral_markers;
+    const call = "[TOOL_CALLS]lookup[ARGS]{\"q\":\"example\"}";
+    const settings: pre.Text = .{ .markers = m, .close_token = true };
+
+    // 1. Direct [TOOL_CALLS] with no [THINK]...[/THINK] parses as tool_calls (whole & streamed).
+    {
+        var tokens: std.ArrayList(u32) = .empty;
+        for (call) |byte| try tokens.append(a, byte);
+        try tokens.append(a, pre.eos);
+        var whole = try pre.sendText(tokens.items, true, request ++ "}", settings, null);
+        defer whole.deinit();
+        try verify(try observe(a, &whole, false), 1, "", "");
+        for ([_]?usize{ 1, 2, 3, null, 4096 }) |stride| {
+            var stream = try pre.sendText(tokens.items, true, request ++ ",\"stream\":true}", settings, stride);
+            defer stream.deinit();
+            try verify(try observe(a, &stream, true), 1, "", "");
+        }
+    }
+
+    // 2. Direct text reply with no [THINK] streams into content, not reasoning.
+    {
+        var tokens: std.ArrayList(u32) = .empty;
+        for ("Done.") |byte| try tokens.append(a, byte);
+        try tokens.append(a, pre.eos);
+        var whole = try pre.sendText(tokens.items, true, request ++ "}", settings, null);
+        defer whole.deinit();
+        try verify(try observe(a, &whole, false), 0, "", "Done.");
+        for ([_]?usize{ 1, 2, 4096 }) |stride| {
+            var stream = try pre.sendText(tokens.items, true, request ++ ",\"stream\":true}", settings, stride);
+            defer stream.deinit();
+            try verify(try observe(a, &stream, true), 0, "", "Done.");
+        }
+    }
+
+    // 3. Unclosed [THINK] followed by [TOOL_CALLS] promotes the call out of reasoning.
+    {
+        const raw = "[THINK]Plan.\n" ++ call;
+        var tokens: std.ArrayList(u32) = .empty;
+        for (raw) |byte| try tokens.append(a, byte);
+        try tokens.append(a, pre.eos);
+        var whole = try pre.sendText(tokens.items, true, request ++ "}", settings, null);
+        defer whole.deinit();
+        try verify(try observe(a, &whole, false), 1, "Plan.", "");
+        for ([_]?usize{ 1, 3, 4096 }) |stride| {
+            var stream = try pre.sendText(tokens.items, true, request ++ ",\"stream\":true}", settings, stride);
+            defer stream.deinit();
+            try verify(try observe(a, &stream, true), 1, "Plan.", "");
+        }
+    }
+
+    // 4. Closed [THINK] containing trailing [TOOL_CALLS] lifts them; trailing prose or incomplete JSON stays reasoning.
+    const mc: Case = .{ .call = call, .markers = m, .own_open = true };
+    try check(a, mc, "Plan.\n" ++ call, "", 1, "Plan.", "");
+    try check(a, mc, "Plan.\n" ++ call ++ "\n" ++ call, "", 2, "Plan.", "");
+    try check(a, mc, "Plan.\n" ++ call ++ "\nMore reasoning.", "", 0, "Plan.\n" ++ call ++ "\nMore reasoning.", "");
+    try check(a, mc, "Plan.\n" ++ call, "\nDone.", 0, "Plan.\n" ++ call, "Done.");
+
+    const partial = "[THINK]Plan.[TOOL_CALLS]lookup[ARGS]{\"q\":\"cut[/THINK]";
+    const split = try reply.splitThinking(a, partial, true, m);
+    try std.testing.expectEqualStrings("Plan.[TOOL_CALLS]lookup[ARGS]{\"q\":\"cut", split.reasoning);
     try std.testing.expectEqualStrings("", split.answer);
 }

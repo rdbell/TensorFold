@@ -9,8 +9,8 @@ pub const Markers = struct { open: []const u8, close: []const u8, optional: bool
 pub const think_markers: Markers = .{ .open = "", .close = "</think>" };
 /// MiniMax-M3's adaptive thinking: the reply writes `<mm:think>...</mm:think>` itself, or `</mm:think>` alone.
 pub const mm_markers: Markers = .{ .open = "", .close = "</mm:think>" };
-/// Mistral 5 Tekken v15 thinking: the reply writes `[THINK]...[/THINK]` itself.
-pub const mistral_markers: Markers = .{ .open = "", .close = "[/THINK]" };
+/// Mistral 5 Tekken v15 thinking: the reply writes `[THINK]...[/THINK]` itself, or answers directly without `[THINK]`.
+pub const mistral_markers: Markers = .{ .open = "", .close = "[/THINK]", .optional = true };
 /// Opener written by a reply when its template leaves thinking open (Kolibri 1, MiniMax-M3, Mistral 5).
 const think_open = "<think>";
 fn openerOf(m: Markers) []const u8 {
@@ -200,7 +200,7 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
         if (at_end + m.close.len <= text.len and std.mem.startsWith(u8, text[at_end..], m.close)) {
             const reasoning = text[0..at_end];
             const answer = trimNewlines(text[at_end + m.close.len ..]);
-            if (pyStrip(answer).len == 0) if (@import("reply_tool_tail.zig").start(reasoning, o)) |call_start|
+            if (pyStrip(answer).len == 0) if (try @import("reply_tool_tail.zig").start(a, reasoning, o)) |call_start|
                 return .{ .reasoning = reasoning[0..call_start], .answer = if (finished) reasoning[call_start..] else "" };
             return .{ .reasoning = reasoning, .answer = answer };
         }
@@ -220,7 +220,7 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
     if (call) |at_call| {
         // a call written before the block closes: held while the block may still close, the answer if the reply ends
         if (!finished) return .{ .reasoning = text[0..at_call], .answer = "" };
-        for (o.calls) |c| if (std.mem.startsWith(u8, text[at_call..], c[0]) and find(text[at_call..], c[1]) != null)
+        for (o.calls) |c| if (std.mem.startsWith(u8, text[at_call..], c[0]) and (if (std.mem.eql(u8, c[1], "\x00")) (try @import("tool_mistral.zig").envelopeEnd(a, text, at_call + c[0].len)) != null else find(text[at_call..], c[1]) != null))
             return .{ .reasoning = text[0..at_call], .answer = text[at_call..] };
         return .{ .reasoning = text, .answer = "" };
     }
